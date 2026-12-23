@@ -10,7 +10,7 @@
  * Monitored anomaly classes:
  *   1. High-frequency Nested VMRUN / VMLAUNCH storms (CVE-2021-29657 double-fetch / fuzzing)
  *   2. Rapid KVM MMIO / page-fault churn per PID (CVE-2026-23401 gPTE->MMIO toggling)
- *   3. Intensive /dev/vhost-vdpa-* and /dev/iommu ioctl bursts (CVE-2024-47748, CVE-2025-39966)
+ *   3. Intensive vhost-vdpa and iommufd ioctl bursts (CVE-2024-47748, CVE-2025-39966)
  */
 
 BEGIN
@@ -18,10 +18,15 @@ BEGIN
     printf("Monitoring KVM / Nested / VFIO / vhost-vdpa telemetry... Hit Ctrl-C to stop.\n");
 }
 
-/* 1. Track nested VMRUN (AMD nSVM) entry rates per QEMU/VMM process */
-tracepoint:kvm:kvm_nested_vmrun
+/* 1. Track nested guest entry rates per QEMU/VMM process
+ *    The tracepoint is kvm_nested_vmrun up to v6.0 and kvm_nested_vmenter since v6.1.
+ *    The wildcard matches whichever one exists, plus kvm_nested_vmenter_failed; the
+ *    probe name is part of the key. A fixed name can stop the script from loading
+ *    on kernels that lack it. Before v6.1 only AMD nSVM entries are traced.
+ */
+tracepoint:kvm:kvm_nested_vm*r*
 {
-    @nested_vmrun[comm, pid] = count();
+    @nested_entry[probe, comm, pid] = count();
 }
 
 /* 2. Track KVM page-fault volume per VMM thread to spot abnormal gPTE/SPTE churn */
@@ -38,9 +43,11 @@ tracepoint:kvm:kvm_vmgexit_enter
 
 /* 4. Audit non-standard processes issuing ioctls on virtualization device FDs
  *    VHOST_SET_VRING_CALL = 0x4008af21, IOMMU_DESTROY = 0x3b80
+ *    iommufd and VFIO share the ioctl type 0x3b (';'). iommufd commands start at
+ *    0x80 and VFIO commands at 0x64, so match 0x3b80-0x3bff to leave VFIO out.
  */
 tracepoint:syscalls:sys_enter_ioctl
-/args->cmd == 0x4008af21 || (args->cmd & 0xff00) == 0x3b00/
+/args->cmd == 0x4008af21 || (args->cmd >= 0x3b80 && args->cmd <= 0x3bff)/
 {
     @virt_ctrl_ioctls[comm, pid, args->cmd] = count();
 }
@@ -49,12 +56,12 @@ interval:s:10
 {
     time("%H:%M:%S ");
     printf("--- 10s Virtualization Telemetry Snapshot ---\n");
-    print(@nested_vmrun, 5);
+    print(@nested_entry, 5);
     print(@kvm_pf, 5);
     print(@sev_vmgexit, 5);
     print(@virt_ctrl_ioctls, 5);
 
-    clear(@nested_vmrun);
+    clear(@nested_entry);
     clear(@kvm_pf);
     clear(@sev_vmgexit);
     clear(@virt_ctrl_ioctls);
@@ -62,7 +69,7 @@ interval:s:10
 
 END
 {
-    clear(@nested_vmrun);
+    clear(@nested_entry);
     clear(@kvm_pf);
     clear(@sev_vmgexit);
     clear(@virt_ctrl_ioctls);
