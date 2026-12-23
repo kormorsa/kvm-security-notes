@@ -2,7 +2,7 @@
 
 **CVE Covered**: `CVE-2024-47748`  
 **Primary Files**: `drivers/vhost/vdpa.c`, `virt/lib/irqbypass.c`  
-**Upstream Fix Series**: `02e9e93` / `ca64edd` stable backports
+**Upstream Fix Commit**: `02e9e9366fef` (mainline); stable backports include `ca64edd7ae93`
 
 ## 1. Architectural Context: KVM <-> `vhost_vdpa` IRQ Bypass Bridge
 
@@ -27,7 +27,7 @@ To eliminate host kernel context switches when hardware completes a packet RX/TX
 
 Look closely at the pointer-lifetime hazard when using a **kernel heap pointer (`struct eventfd_ctx *`) as an identity token** in a global registry (`producers` list in `virt/lib/irqbypass.c`):
 
-1. When user space invokes `ioctl(VHOST_SET_VRING_CALL)` on a `vhost_vdpa` virtqueue (`vhost_vring_ioctl()` in `drivers/vhost/vringh.c` / `vhost.c`), `vhost_vring_ioctl()` swaps `vq->call_ctx.ctx` to the new `eventfd` (or `NULL` when clearing) and calls **`eventfd_ctx_put(old_ctx)`**, immediately dropping the reference count on `old_ctx` — **freeing `old_ctx` back to the SLUB allocator if user space closed the `eventfd` file descriptor**!
+1. When user space invokes `ioctl(VHOST_SET_VRING_CALL)` on a `vhost_vdpa` virtqueue (`vhost_vring_ioctl()` in `drivers/vhost/vhost.c`), `vhost_vring_ioctl()` swaps `vq->call_ctx.ctx` to the new `eventfd` (or `NULL` when clearing) and calls **`eventfd_ctx_put(old_ctx)`**, immediately dropping the reference count on `old_ctx` — **freeing `old_ctx` back to the SLUB allocator if user space closed the `eventfd` file descriptor**!
 2. However, in `drivers/vhost/vdpa.c`, `vhost_vdpa_setup_vq_irq()` / `vhost_vdpa_clean_irq()` left **`vq->call_ctx.producer.token`** still pointing to `old_ctx` while registered (or unregistered it *after* `vhost_vring_ioctl()` had already dropped `old_ctx`'s refcount, or re-registered/unregistered across `VHOST_VDPA_SET_STATUS` transitions without holding a dedicated `eventfd_ctx` reference for the `producer`)!
 
 ```text
@@ -48,9 +48,10 @@ Look closely at the pointer-lifetime hazard when using a **kernel heap pointer (
 
 ## 3. Upstream Fix & Defensive Mitigations
 
-### Fix Mechanics (`02e9e93` / `ca64edd` series)
-- **Unregister Producer *Before* Dropping `eventfd_ctx`**: `vhost_vdpa` intercepts `VHOST_SET_VRING_CALL` and unconditionally calls `vhost_vdpa_unsetup_vq_irq(v, idx)` (`irq_bypass_unregister_producer(&vq->call_ctx.producer)`) **prior** to delegating to `vhost_vring_ioctl()`, ensuring `old_ctx` is never freed while still enrolled in `irqbypass`.
-- Clear `producer.token = NULL` immediately upon unregistration so subsequent status transitions cannot re-use a released `eventfd_ctx` address.
+### Fix Mechanics (`02e9e9366fef`, `vhost_vdpa: assign irq bypass producer token correctly`)
+- **Unregister Producer *Before* Dropping `eventfd_ctx`**: `vhost_vdpa_vring_ioctl()` now handles `VHOST_SET_VRING_CALL` before delegating to `vhost_vring_ioctl()`. If the virtqueue already has a call eventfd, it calls `vhost_vdpa_unsetup_vq_irq(v, idx)` (`irq_bypass_unregister_producer(&vq->call_ctx.producer)`) when the device status has `DRIVER_OK` set, so `old_ctx` is never freed while still enrolled in `irqbypass`.
+- **Clear the Token**: it then sets `producer.token = NULL`, so later status transitions cannot re-use a released `eventfd_ctx` address.
+- **Bind the Token to the ioctl**: `producer.token` is now assigned only in the `VHOST_SET_VRING_CALL` handler, after `vhost_vring_ioctl()` has installed the new eventfd. `vhost_vdpa_setup_vq_irq()`, which can also run from `set_status()`, no longer unregisters the producer or changes the token.
 
 ### Host Hardening
 - Unload and blocklist `vhost_vdpa` (`/etc/modprobe.d/blacklist-vhost-vdpa.conf`) on virtualization hosts that do not attach physical vDPA SmartNICs/DPUs.

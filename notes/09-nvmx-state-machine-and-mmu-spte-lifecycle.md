@@ -1,7 +1,8 @@
 # x86 MMU SPTE Transitions & Intel nVMX State Machine Invariants
 
 **CVEs Covered**: `CVE-2026-23401`, `CVE-2021-47092`  
-**Primary Files**: `arch/x86/kvm/mmu/mmu.c`, `arch/x86/kvm/mmu/spte.c`, `arch/x86/kvm/vmx/nested.c`
+**Primary Files**: `arch/x86/kvm/mmu/mmu.c`, `arch/x86/kvm/mmu/spte.c`, `arch/x86/kvm/vmx/vmx.c`, `arch/x86/kvm/vmx/nested.c`  
+**Upstream Fix Commits**: `aad885e77496` (`CVE-2026-23401`), `a80dfc025924` (`CVE-2021-47092`)
 
 ## 1. KVM x86 MMU SPTE State Machine Overview
 
@@ -15,7 +16,7 @@ Crucially, **a `shadow-present` SPTE and an `MMIO` SPTE are mutually exclusive s
 
 ## 2. CVE-2026-23401: Unzapped Shadow-Present SPTE During MMIO SPTE Creation
 
-### Root Cause (`arch/x86/kvm/mmu/mmu.c`, fixed by `bce7fe59d435` / `aad885e77496`)
+### Root Cause (`arch/x86/kvm/mmu/mmu.c`, fixed by `aad885e77496`; stable backports include `bce7fe59d435`)
 
 When shadowing guest page tables (such as nested EPT or shadow paging), KVM caches translations from Guest Virtual Address (GVA) -> Guest Physical Address (GPA) -> Host Physical Address (HPA) in shadow SPTEs (`*sptep`).
 
@@ -50,15 +51,19 @@ Because `mmu_set_spte()` jumped straight into `mark_mmio_spte(vcpu, sptep, gfn, 
 
 ### Upstream Fix (`KVM: x86/mmu: Drop/zap existing present SPTE even when creating an MMIO SPTE`)
 
-Before invoking `mark_mmio_spte()` in `mmu_set_spte()`, KVM now explicitly checks `if (is_shadow_present_pte(*sptep))` and cleanly drops/zaps the old SPTE (removing its `rmap` entry and queueing a remote TLB flush) before installing the non-present MMIO SPTE:
+The fix **moves** the MMIO branch in `mmu_set_spte()` so that it runs *after* the existing shadow-present handling. That earlier code already drops or zaps the old SPTE (removing its `rmap` entry) and records in `flush` whether a remote TLB flush is needed:
 
 ```c
+if (is_shadow_present_pte(*sptep)) {
+    /* existing handling: drop/zap the old SPTE and set 'flush' if required */
+    ...
+}
+
 if (unlikely(is_noslot_pfn(pfn))) {
-    if (is_shadow_present_pte(*sptep)) {
-        drop_spte(kvm, sptep);
-        kvm_flush_remote_tlbs_with_address(kvm, gfn, 1);
-    }
+    vcpu->stat.pf_mmio_spte_created++;
     mark_mmio_spte(vcpu, sptep, gfn, pte_access);
+    if (flush)
+        kvm_flush_remote_tlbs_gfn(vcpu->kvm, gfn, level);
     return RET_PF_EMULATE;
 }
 ```
@@ -73,6 +78,6 @@ In Intel VMX (`arch/x86/kvm/vmx/nested.c`), `VMLAUNCH` / `VMRESUME` has two stri
 
 ### Root Cause & Fix
 
-A regression set `vmx->fail = 1` when `is_guest_mode(vcpu)` (L2 active) coincided with `vmx->emulation_required`. Because `__vmx_handle_exit()` intercepts `emulation_required` *before* checking nested exits (`handle_invalid_guest_state()`), `vmx->fail = 1` remained silently Armed while L2 continued running or tore down. During VM teardown (`vmx_free_vcpu` -> `vmx_leave_nested` -> `nested_vmx_vmexit`), KVM hit `WARN_ON_ONCE(vmx->fail)` because an active L2 context can never legitimately hold a pending L1 VM-Fail flag.
+A regression set `vmx->fail = 1` when `is_guest_mode(vcpu)` (L2 active) coincided with `vmx->emulation_required`. Because `__vmx_handle_exit()` intercepts `emulation_required` *before* checking nested exits (`handle_invalid_guest_state()`), `vmx->fail = 1` remained silently armed while L2 continued running or tore down. During VM teardown (`vmx_free_vcpu` -> `vmx_leave_nested` -> `nested_vmx_vmexit`), KVM hit `WARN_ON_ONCE(vmx->fail)` because an active L2 context can never legitimately hold a pending L1 VM-Fail flag.
 
-The fix unconditionally clears `vmx->fail = 0` whenever entering the `emulation_required` guest-state path, preserving strict separation between VMCS control validation (`VM-Fail`) and guest-state checks (`VM-Exit`).
+The fix (`a80dfc025924`, in `vmx_vcpu_run()`) unconditionally sets `vmx->fail = 0` whenever entering the `emulation_required` guest-state path, preserving strict separation between VMCS control validation (`VM-Fail`) and guest-state checks (`VM-Exit`).
