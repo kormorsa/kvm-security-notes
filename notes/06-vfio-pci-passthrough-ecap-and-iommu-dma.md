@@ -2,7 +2,7 @@
 
 **CVE Covered**: `CVE-2024-53214`  
 **Primary Files**: `drivers/vfio/pci/vfio_pci_config.c`, `drivers/vfio/vfio_iommu_type1.c`  
-**Upstream Fix Commit**: `9567bd34aa3b`
+**Upstream Fix Commit**: `fe4bf8d0b671` (mainline); stable backports include `9567bd34aa3b`
 
 ## 1. VFIO PCI Config Space Virtualization Architecture
 
@@ -30,15 +30,16 @@ When guest/VMM user space subsequently issued `pread64()` / `pwrite64()` on the 
 /* Vulnerable lookup in drivers/vfio/pci/vfio_pci_config.c */
 cap_id = vdev->pci_config_map[pos];
 ...
+WARN_ON(cap_id > PCI_EXT_CAP_ID_MAX);   /* warns, but does not stop */
 /* BUG: If cap_id > PCI_EXT_CAP_ID_MAX (e.g. hidden unknown head ecap at 0x100),
  * indexing &ecap_perms[cap_id] reads out-of-bounds past ecap_perms[]!
  */
 perm = &ecap_perms[cap_id];
 ```
 
-`vfio_config_do_rw()` indexed `ecap_perms[cap_id]` **without checking `cap_id > PCI_EXT_CAP_ID_MAX`**, reading kernel memory out-of-bounds as a `struct perm_bits` structure (containing function pointers `readfn` / `writefn` and bitmasks!) and triggering a kernel warning/crash at `drivers/vfio/pci/vfio_pci_config.c:1900` (`CWE-125` / `CWE-129`).
+`vfio_config_do_rw()` only had a `WARN_ON(cap_id > PCI_EXT_CAP_ID_MAX)` and then indexed `ecap_perms[cap_id]` **anyway**, reading kernel memory out-of-bounds as a `struct perm_bits` structure (containing function pointers `readfn` / `writefn` and bitmasks!) and triggering a kernel warning/crash at `drivers/vfio/pci/vfio_pci_config.c:1900` (`CWE-125` / `CWE-129`).
 
-## 3. Upstream Fix (`9567bd34aa3b`) & VFIO Passthrough Security Model
+## 3. Upstream Fix (`fe4bf8d0b671`) & VFIO Passthrough Security Model
 
 ### Fix (`vfio/pci: Properly hide first-in-list PCIe extended capability`)
 In `vfio_config_do_rw()`, when handling extended capability space (`pos >= PCI_CFG_SPACE_SIZE`), if `cap_id > PCI_EXT_CAP_ID_MAX`, `vfio-pci` no longer indexes `ecap_perms[cap_id]`; instead, it substitutes a dedicated static `direct_ro_perms` (`struct perm_bits`) granting safe virtualized read-only header access (returning the zeroed ID/version and virtualized next pointer).

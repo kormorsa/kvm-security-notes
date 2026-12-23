@@ -2,7 +2,7 @@
 
 **CVEs Covered**: `CVE-2022-2153`, `CVE-2021-30178`  
 **Primary Files**: `arch/x86/kvm/hyperv.c`, `arch/x86/kvm/x86.c`, `arch/x86/kvm/lapic.c`  
-**Upstream Fix Commits**: `00b5f37189d2`, `7ec37d1cbe17`, `b1e34d325397`, `919f4ebc5987`
+**Upstream Fix Commits**: `7ec37d1cbe17`, `00b5f37189d2`, `b1e34d325397` (`CVE-2022-2153`), `919f4ebc5987` (`CVE-2021-30178`)
 
 ## 1. Why Linux KVM Emulates Hyper-V (`arch/x86/kvm/hyperv.c`)
 
@@ -22,33 +22,38 @@ Crucially, **KVM allows user space to configure VM interrupt controllers in thre
 
 SynIC and Synthetic Timers inherently depend on an **in-kernel Local APIC** (`lapic_in_kernel(vcpu) == true`) to inject synthetic interrupt vectors (`kvm_irq_delivery_to_apic_fast()`).
 
-However, prior to the `00b5f37189d2` / `b1e34d325397` fix series:
-1. A local user with `/dev/kvm` access could create a VM **without** calling `ioctl(KVM_CREATE_IRQCHIP)` (leaving `vcpu->arch.apic == NULL`), yet still enable `KVM_CAP_HYPERV_SYNIC` / write Hyper-V Stimer MSRs via `KVM_SET_MSRS`!
+KVM already refused to **enable** `KVM_CAP_HYPERV_SYNIC` / `KVM_CAP_HYPERV_SYNIC2` without an in-kernel irqchip (`irqchip_in_kernel()` check, `-EINVAL`). The gap was in the MSR path. Prior to the fix series:
+1. A local user with `/dev/kvm` access could create a VM **without** calling `ioctl(KVM_CREATE_IRQCHIP)` (leaving `vcpu->arch.apic == NULL`) and never activate SynIC, yet still write SynIC and Stimer MSRs through `KVM_SET_MSRS`. The `synic->active` check was skipped for host-initiated writes (`if (!synic->active && !host) return 1;`).
 2. Upon `ioctl(KVM_RUN)`, `vcpu_enter_guest()` processed pending `KVM_REQ_HV_STIMER` requests by calling `kvm_hv_process_stimers(vcpu)` (`arch/x86/kvm/hyperv.c`).
-3. When an expired stimer fired in direct or SynIC mode, delivery called into `synic_set_irq()` -> `kvm_apic_set_irq()` / `kvm_irq_delivery_to_apic_fast()`, which dereferenced **`vcpu->arch.apic` (`NULL`)** inside Ring-0 host kernel context:
+3. When an expired stimer delivered its message through SynIC, `synic_set_irq()` built an interrupt with the `APIC_DEST_SELF` shorthand and passed `vcpu->arch.apic` (`NULL`) as the source APIC. `kvm_irq_delivery_to_apic_fast()` then dereferenced `src->vcpu` in Ring-0 host kernel context. (Direct-mode stimers were not affected: `stimer_notify_direct()` already checked `lapic_in_kernel()`.)
 
 ```text
   Local User Process (/dev/kvm)
     |-> ioctl(KVM_CREATE_VM)          [No KVM_CREATE_IRQCHIP -> vcpu->arch.apic = NULL]
-    |-> ioctl(KVM_CREATE_VCPU)
-    |-> ioctl(KVM_ENABLE_CAP, KVM_CAP_HYPERV_SYNIC)
-    |-> ioctl(KVM_SET_MSRS)           [Arm HV_X64_MSR_STIMER0_CONFIG / COUNT]
+    |-> ioctl(KVM_CREATE_VCPU)        [SynIC is never activated]
+    |-> ioctl(KVM_SET_MSRS)           [Host-initiated SynIC + STIMER0 MSR writes]
     `-> ioctl(KVM_RUN)
           `-> vcpu_enter_guest()
                 `-> kvm_hv_process_stimers()
-                      `-> stimer_expiration() -> synic_set_irq()
-                            `-> kvm_irq_delivery_to_apic_fast()
-                                  `-> NULL pointer dereference on apic!
+                      `-> stimer_expiration() -> stimer_send_msg()
+                            `-> synic_deliver_msg() -> synic_set_irq()
+                                  `-> kvm_irq_delivery_to_apic_fast()
+                                        `-> src->vcpu with src == NULL!
 ```
+
+The impact is a host kernel oops (local denial of service).
 
 ### Upstream Fix (`7ec37d1cbe17`, `00b5f37189d2`, `b1e34d325397`)
 
-Upstream closed both the API entry gate and the delivery fast-path:
-- **Gate SynIC Capability on In-Kernel LAPIC**: `kvm_hv_activate_synic()` now rejects `KVM_CAP_HYPERV_SYNIC` / `KVM_CAP_HYPERV_SYNIC2` with `-EINVAL` if `!lapic_in_kernel(vcpu)`.
-- **Defensive Guard in Delivery**: `kvm_apic_set_irq()` and fast APIC delivery paths verify `lapic_in_kernel(vcpu)` rather than assuming callers already checked IRQCHIP configuration.
+Upstream closed both the MSR entry point and the delivery path:
+- **Block the MSR Writes** (`b1e34d325397`): `synic_set_msr()`, `stimer_set_config()` and `stimer_set_count()` now reject **non-zero** host writes when SynIC was not activated. Writing zero is still allowed because QEMU clears `HV_X64_MSR_STIMER0_CONFIG` without SynIC.
+- **Check in `synic_set_irq()`** (`7ec37d1cbe17`): returns `-EINVAL` through `KVM_BUG_ON(!lapic_in_kernel(vcpu), ...)`.
+- **Check in `kvm_irq_delivery_to_apic_fast()`** (`00b5f37189d2`): `KVM_BUG_ON(!src, kvm)` for `APIC_DEST_SELF`, which kills only the offending VM instead of crashing the host.
 
-## 3. CVE-2021-30178: Conditional Hyper-V Context Allocation (`synic_get`)
+## 3. CVE-2021-30178: Lazily Allocated Hyper-V Context (`synic_get`)
 
-During the Linux 5.12 cycle, commit `8f014550dfb1` ("KVM: x86: hyper-v: Make Hyper-V emulation enablement conditional") switched `vcpu_hv` (`vcpu->arch.hyperv`) from an embedded struct inside `kvm_vcpu_arch` to a **lazily allocated heap pointer** (`to_hv_vcpu(vcpu)` returning `NULL` until Hyper-V CPUID/capabilities are enabled on that vCPU).
+During the Linux 5.12 cycle, two commits changed the lifetime of the per-vCPU Hyper-V context (`vcpu->arch.hyperv`):
+- `4592b7eaa87d` ("KVM: x86: hyper-v: Allocate 'struct kvm_vcpu_hv' dynamically") turned it from a struct embedded in `kvm_vcpu_arch` into a heap pointer.
+- `8f014550dfb1` ("KVM: x86: hyper-v: Make Hyper-V emulation enablement conditional") made the allocation **lazy**, so `to_hv_vcpu(vcpu)` returns `NULL` until a Hyper-V MSR is accessed or SynIC is enabled on that vCPU.
 
-Helper `to_hv_synic(vcpu)` / `synic_get()` dereferenced `&hv_vcpu->synic` without checking whether `hv_vcpu` had been allocated yet, allowing cross-vCPU SynIC message/event operations targeting an uninitialized vCPU ID to hit a `NULL` pointer offset dereference. Commit `919f4ebc5987` added explicit `hv_vcpu` NULL checks in `synic_get()`.
+`synic_get()` only checked that the vCPU existed, then used `to_hv_synic(vcpu)` without checking whether the context had been allocated. The syzkaller reproducer reached it by **setting the VM's IRQ routing table with a Hyper-V SINT entry** without ever enabling SynIC (`kvm_set_irq_routing()` -> `kvm_hv_irq_routing_update()` -> `kvm_hv_set_sint_gsi()` -> `synic_get()`), causing a `NULL` pointer dereference. Commit `919f4ebc5987` changed the check to `if (!vcpu || !to_hv_vcpu(vcpu)) return NULL;`.
